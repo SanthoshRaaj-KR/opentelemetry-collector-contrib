@@ -14,6 +14,8 @@ import (
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exportertest"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/prometheusremotewriteexporter/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/internal/common/testutil"
@@ -128,4 +130,37 @@ func Test_createMetricsExporter_disableResourceToTelemetryConversion(t *testing.
 	require.NoError(t, err)
 	require.NotNil(t, legacyExp)
 	assert.True(t, legacyExp.Capabilities().MutatesData)
+}
+
+func Test_createMetricsExporter_deprecatedTopLevelHTTPSettingsWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		keys     []string
+		wantWarn bool
+	}{
+		{name: "top-level settings", keys: []string{"endpoint", "headers"}, wantWarn: true},
+		{name: "http block", keys: nil, wantWarn: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := createDefaultConfig().(*Config)
+			cfg.HTTP.Endpoint = "http://localhost:9009/api/v1/push"
+			cfg.deprecatedTopLevelHTTPKeys = tc.keys
+
+			core, logs := observer.New(zap.WarnLevel)
+			set := exportertest.NewNopSettings(metadata.Type)
+			set.Logger = zap.New(core)
+
+			exp, err := createMetricsExporter(t.Context(), set, cfg)
+			require.NoError(t, err)
+			require.NotNil(t, exp)
+
+			warnings := logs.FilterMessageSnippet("top-level HTTP client settings are deprecated").All()
+			if !tc.wantWarn {
+				assert.Empty(t, warnings)
+				return
+			}
+			require.Len(t, warnings, 1)
+			assert.Equal(t, []any{"endpoint", "headers"}, warnings[0].ContextMap()["settings"])
+		})
+	}
 }

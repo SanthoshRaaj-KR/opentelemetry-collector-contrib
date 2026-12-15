@@ -5,6 +5,8 @@ package prometheusremotewriteexporter
 
 import (
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +90,8 @@ func TestLoadConfig(t *testing.T) {
 				ExternalLabels:    map[string]string{"key1": "value1", "key2": "value2"},
 				ClientConfig:      confighttp.ClientConfig{},
 				HTTP:              clientConfigWithHeaders,
+				// The HTTP settings of this exporter are top-level, so they are recorded for the deprecation warning.
+				deprecatedTopLevelHTTPKeys: []string{"endpoint", "headers", "tls", "write_buffer_size"},
 				//nolint:staticcheck // test deprecated field
 				ResourceToTelemetrySettings: resourcetotelemetry.Config{Enabled: true},
 				TargetInfo: TargetInfo{
@@ -126,7 +130,8 @@ func TestLoadConfig(t *testing.T) {
 					cc.Timeout = 5 * time.Second
 					return cc
 				}(),
-				RemoteWriteProtoMsg: remoteapi.WriteV2MessageType,
+				deprecatedTopLevelHTTPKeys: []string{"endpoint"},
+				RemoteWriteProtoMsg:        remoteapi.WriteV2MessageType,
 				TargetInfo: TargetInfo{
 					Enabled: true,
 				},
@@ -208,7 +213,8 @@ func TestLoadConfig(t *testing.T) {
 					cc.Timeout = 5 * time.Second
 					return cc
 				}(),
-				RemoteWriteProtoMsg: remoteapi.WriteV1MessageType,
+				deprecatedTopLevelHTTPKeys: []string{"endpoint"},
+				RemoteWriteProtoMsg:        remoteapi.WriteV1MessageType,
 				TargetInfo: TargetInfo{
 					Enabled: true,
 				},
@@ -220,6 +226,7 @@ func TestLoadConfig(t *testing.T) {
 				cfg := createDefaultConfig().(*Config)
 				cfg.ClientConfig = confighttp.ClientConfig{}
 				cfg.HTTP.Endpoint = "localhost:8888"
+				cfg.deprecatedTopLevelHTTPKeys = []string{"endpoint"}
 				cfg.ResourceConstantLabels = resourcetotelemetry.Config{
 					Included: []string{"service*"},
 					Excluded: []string{"service.attr1"},
@@ -313,11 +320,12 @@ func TestHTTPOverridesFlatConfig(t *testing.T) {
 		checkDefaults       bool
 	}{
 		{
-			name:               "gate disabled, http block set overrides flat",
+			// The top-level timeout is the exporter timeout, not a flat HTTP setting, so it may be
+			// combined with the http block.
+			name:               "gate disabled, top-level timeout with http block",
 			featureGateEnabled: false,
 			conf: map[string]any{
-				"endpoint": flatEndpoint,
-				"timeout":  flatTimeout.String(),
+				"timeout": flatTimeout.String(),
 				"http": map[string]any{
 					"endpoint": httpEndpoint,
 				},
@@ -442,7 +450,7 @@ func TestHTTPOverridesFlatConfig(t *testing.T) {
 					"timeout":  httpTimeout.String(),
 				},
 			},
-			wantErr: "top-level HTTP client settings are not allowed",
+			wantErr: "top-level HTTP client settings [endpoint] are not allowed",
 		},
 	}
 
@@ -494,4 +502,136 @@ func TestResourceConstantLabelsValidation(t *testing.T) {
 
 	cfg.ResourceToTelemetrySettings = resourcetotelemetry.Config{}
 	require.NoError(t, cfg.Validate())
+}
+
+// Regression test for https://github.com/open-telemetry/opentelemetry-collector-contrib/issues/53747:
+// top-level HTTP client settings used to be silently dropped as soon as an http block was present.
+func TestTopLevelHTTPSettingsWithHTTPBlockRejected(t *testing.T) {
+	testCases := []struct {
+		name    string
+		conf    map[string]any
+		wantErr string
+	}{
+		{
+			name: "top-level endpoint with http.headers",
+			conf: map[string]any{
+				"endpoint": "https://example.com/api/v1/write",
+				"http": map[string]any{
+					"headers": map[string]any{"Authorization": "ApiKey secret"},
+				},
+			},
+			wantErr: "top-level HTTP client settings [endpoint] cannot be combined with the 'http' block",
+		},
+		{
+			name: "top-level headers with http.endpoint",
+			conf: map[string]any{
+				"headers": map[string]any{"Authorization": "ApiKey secret"},
+				"http": map[string]any{
+					"endpoint": "https://example.com/api/v1/write",
+				},
+			},
+			wantErr: "top-level HTTP client settings [headers] cannot be combined with the 'http' block",
+		},
+		{
+			name: "endpoint set in both places",
+			conf: map[string]any{
+				"endpoint": "http://flat.example.com",
+				"http": map[string]any{
+					"endpoint": "http://http.example.com",
+				},
+			},
+			wantErr: "top-level HTTP client settings [endpoint] cannot be combined with the 'http' block",
+		},
+		{
+			name: "all ignored settings are named, timeout is not",
+			conf: map[string]any{
+				"endpoint":    "http://flat.example.com",
+				"tls":         map[string]any{"insecure": true},
+				"compression": "snappy",
+				"timeout":     "10s",
+				"http": map[string]any{
+					"endpoint": "http://http.example.com",
+				},
+			},
+			wantErr: "top-level HTTP client settings [compression endpoint tls] cannot be combined with the 'http' block",
+		},
+		{
+			// keepalive was missing from the former hand-written list of top-level HTTP client keys.
+			name: "top-level keepalive with http block",
+			conf: map[string]any{
+				"keepalive": map[string]any{"max_idle_conns": 10},
+				"http": map[string]any{
+					"endpoint": "http://http.example.com",
+				},
+			},
+			wantErr: "top-level HTTP client settings [keepalive] cannot be combined with the 'http' block",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer testutil.SetFeatureGateForTest(t, metadata.ExporterPrometheusremotewritexporterRemoveTopLevelHTTPSettingsFeatureGate, false)()
+
+			cfg := createDefaultConfig().(*Config)
+			err := confmap.NewFromStringMap(tc.conf).Unmarshal(cfg)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestDeprecatedTopLevelHTTPKeysRecorded(t *testing.T) {
+	defer testutil.SetFeatureGateForTest(t, metadata.ExporterPrometheusremotewritexporterRemoveTopLevelHTTPSettingsFeatureGate, false)()
+
+	t.Run("top-level settings only", func(t *testing.T) {
+		cfg := createDefaultConfig().(*Config)
+		require.NoError(t, confmap.NewFromStringMap(map[string]any{
+			"endpoint": "http://flat.example.com",
+			"headers":  map[string]any{"X-Scope-OrgID": "1"},
+			"timeout":  "10s",
+		}).Unmarshal(cfg))
+		assert.Equal(t, "http://flat.example.com", cfg.HTTP.Endpoint)
+		assert.Equal(t, []string{"endpoint", "headers"}, cfg.deprecatedTopLevelHTTPKeys)
+	})
+
+	t.Run("http block only", func(t *testing.T) {
+		cfg := createDefaultConfig().(*Config)
+		require.NoError(t, confmap.NewFromStringMap(map[string]any{
+			"timeout": "10s",
+			"http": map[string]any{
+				"endpoint": "http://http.example.com",
+			},
+		}).Unmarshal(cfg))
+		assert.Empty(t, cfg.deprecatedTopLevelHTTPKeys)
+	})
+}
+
+func TestTopLevelHTTPClientKeys(t *testing.T) {
+	for _, key := range []string{"endpoint", "headers", "tls", "auth", "compression", "keepalive", "dialer_middleware"} {
+		assert.Contains(t, topLevelHTTPClientKeys, key)
+	}
+	assert.NotContains(t, topLevelHTTPClientKeys, "timeout")
+
+	// A key that is both an HTTP client key and a key of the exporter itself would be rejected
+	// next to an http block although it is valid there, as "timeout" would be if it were not
+	// left out. Fail if confighttp ever adds such a key.
+	var exporterKeys []string
+	var collect func(reflect.Type)
+	collect = func(typ reflect.Type) {
+		for field := range typ.Fields() {
+			if !field.IsExported() || field.Name == "ClientConfig" {
+				continue
+			}
+			name, opts, _ := strings.Cut(field.Tag.Get("mapstructure"), ",")
+			if strings.Contains(opts, "squash") {
+				collect(field.Type)
+				continue
+			}
+			exporterKeys = append(exporterKeys, name)
+		}
+	}
+	collect(reflect.TypeFor[Config]())
+	require.Contains(t, exporterKeys, "timeout")
+	for _, key := range exporterKeys {
+		assert.NotContains(t, topLevelHTTPClientKeys, key, "key %q of the exporter collides with a top-level HTTP client key", key)
+	}
 }
